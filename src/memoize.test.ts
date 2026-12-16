@@ -761,6 +761,16 @@ describe('memoize', () => {
     expect(callback).toHaveBeenCalledTimes(2)
   })
 
+  it('keeps 0 and -0 apart next to a reference key', () => {
+    const shared = () => 1
+    const callback = mock((x: number, _: () => number) => 1 / x)
+    const fn = memoize(callback)
+
+    expect(fn(0, shared)).toBe(Number.POSITIVE_INFINITY)
+    expect(fn(-0, shared)).toBe(Number.NEGATIVE_INFINITY)
+    expect(callback).toHaveBeenCalledTimes(2)
+  })
+
   it('never mixes up an argument list with a single array argument', () => {
     const shared = () => 1
     // eslint-disable-next-line ts/no-explicit-any
