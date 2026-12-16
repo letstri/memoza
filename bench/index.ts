@@ -1,6 +1,6 @@
 /* eslint-disable no-console */
 import type { AnyFunction } from '../src/utils'
-import { readFileSync } from 'node:fs'
+import { readFileSync, writeFileSync } from 'node:fs'
 import { cpus } from 'node:os'
 import process from 'node:process'
 import emotionMemoize from '@emotion/memoize'
@@ -10,487 +10,369 @@ import memoizePkg from 'memoize'
 import memoizee from 'memoizee'
 import { memoize as memoza } from '../src/memoize'
 
-const HIT_TRIALS = 7
-const MISS_TRIALS = 5
+// Usage:
+//   bun bench/index.ts            print the tables
+//   bun bench/index.ts --write    also put them into README.md
+
+const RUNS = 5
+const TRIALS = 7
 const WARMUP_ROUNDS = 10_000
-const HIT_DATASET_SIZE = 256
+const KEYS = 256
 const HIT_ROUNDS = 2_500
-const MISS_COUNT = 50_000
+const MISS_COUNT = 20_000
 
-let sink = 0
-function blackhole(value: number) {
-  sink ^= value | 0
+// --- libraries -------------------------------------------------------------
+
+type Create = (fn: AnyFunction) => AnyFunction
+type Library = 'memoza' | 'memoize' | 'memoizee' | 'lodash.memoize' | '@formatjs/fast-memoize' | '@emotion/memoize'
+
+interface Setup {
+  create: Create
+  /** The library needs a hand-written key function for this workload. */
+  custom?: boolean
 }
 
-interface Obj { id: number, tag: string, nested: { even: boolean, score: number } }
-
-interface Competitor {
-  label: string
-  packageName: string
-  create: (fn: AnyFunction) => AnyFunction
-}
-
-interface Suite {
-  title: string
-  note?: string
-  trials: number
-  competitors: Record<string, Competitor>
-  trial: (create: (fn: AnyFunction) => AnyFunction) => { ms: number, operations: number }
-}
-
-function stringWorkload(input: string) {
-  let total = 0
-  for (let i = 0; i < input.length; i++)
-    total += input.charCodeAt(i) * (i + 1)
-  return total
-}
-
-function tupleWorkload(a: number, b: number) {
-  return (a * 31) ^ (b * 17)
-}
-
-function objectWorkload(v: Obj) {
-  return v.id * 101 + v.tag.length * 7 + (v.nested.even ? 1 : 0) + v.nested.score
-}
-
-const hitKeys = Array.from({ length: HIT_DATASET_SIZE }, (_, i) => `key-${i % 61}-${i}`)
-const missKeys = Array.from({ length: MISS_COUNT }, (_, i) => `miss-${i}-${i * 17}`)
-const tupleKeys = Array.from({ length: HIT_DATASET_SIZE }, (_, i) => [i % 97, (i * 7) % 101] as const)
-const objectTags = Array.from({ length: 11 }, (_, i) => `group-${i}`)
-
-// Built per call so the object suite really measures by-value keying rather
-// than repeated lookups of the same few references.
-function makeObject(i: number): Obj {
-  return {
-    id: i % 79,
-    tag: objectTags[i % 11]!,
-    nested: { even: i % 2 === 0, score: (i * 13) % 17 },
-  }
-}
+type Setups = Partial<Record<Library, Setup>>
 
 const jsonStringify = JSON.stringify as (value: unknown) => string
 
+const asIs: Setups = {
+  'memoza': { create: fn => memoza(fn) },
+  'memoize': { create: fn => memoizePkg(fn) },
+  'memoizee': { create: fn => memoizee(fn) },
+  'lodash.memoize': { create: fn => lodashMemoize(fn) },
+  '@formatjs/fast-memoize': { create: fn => fastMemoize(fn) },
+}
+
+const stringOnly: Setups = { ...asIs, '@emotion/memoize': { create: fn => emotionMemoize(fn) } }
+
+const manyPrimitives: Setups = {
+  ...asIs,
+  'memoize': { custom: true, create: fn => memoizePkg(fn, { cacheKey: jsonStringify }) },
+  'lodash.memoize': { custom: true, create: fn => lodashMemoize(fn, (...args: unknown[]) => JSON.stringify(args)) },
+}
+
+const manyByValue: Setups = {
+  ...manyPrimitives,
+  memoizee: { custom: true, create: fn => memoizee(fn, { normalizer: jsonStringify }) },
+}
+
+const oneByValue: Setups = {
+  ...manyByValue,
+  'lodash.memoize': { custom: true, create: fn => lodashMemoize(fn, jsonStringify) },
+}
+
+// Every library derives its key from the only argument with `key`.
+function keyedBy(key: (arg: never) => string, memozaSetup: Setup): Setups {
+  const keyOf = key as (arg: unknown) => string
+  return {
+    'memoza': memozaSetup,
+    'memoize': { custom: true, create: fn => memoizePkg(fn, { cacheKey: ([arg]) => keyOf(arg) }) },
+    'memoizee': { custom: true, create: fn => memoizee(fn, { normalizer: args => keyOf(args[0]) }) },
+    'lodash.memoize': { custom: true, create: fn => lodashMemoize(fn, keyOf) },
+    '@formatjs/fast-memoize': { custom: true, create: fn => fastMemoize(fn, { serializer: keyOf as never }) },
+  }
+}
+
+// --- data ------------------------------------------------------------------
+
 class User {
-  constructor(public id: number, public name: string) {}
+  constructor(public id: string, public name: string) {}
 }
 
-const users = Array.from({ length: HIT_DATASET_SIZE }, (_, i) => new User(i, `user-${i}`))
-const tripleKeys = Array.from({ length: HIT_DATASET_SIZE }, (_, i) => [i % 97, objectTags[i % 11]!, i % 2 === 0] as const)
-
-function userWorkload(user: User) {
-  return user.id * 31 + user.name.length
+function range<T>(length: number, make: (i: number) => T): T[] {
+  return Array.from({ length }, (_, i) => make(i))
 }
 
-function tripleWorkload(a: number, b: string, c: boolean) {
-  return a * 31 + b.length * 7 + (c ? 1 : 0)
+const tags = range(11, i => `group-${i}`)
+const strings = range(KEYS, i => `key-${i % 61}-${i}`)
+const missStrings = range(MISS_COUNT, i => `miss-${i}-${i * 17}`)
+const users = range(KEYS, i => new User(`id-${i}`, `user-${i}`))
+
+const smallObject = (i: number) => ({ id: i, tag: tags[i % 11]!, nested: { even: i % 2 === 0, score: i % 17 } })
+
+function largeObject(i: number) {
+  return {
+    page: i,
+    limit: 50,
+    sort: { field: 'createdAt', direction: 'desc' },
+    filters: range(8, j => ({ field: tags[j]!, operator: 'eq', value: i + j, enabled: j % 2 === 0 })),
+    select: ['id', 'name', 'email', 'createdAt', 'updatedAt'],
+  }
 }
 
-function mixedWorkload(id: number, options: { verbose: boolean, depth: number }) {
-  return id * 31 + options.depth + (options.verbose ? 1 : 0)
+// --- suites ----------------------------------------------------------------
+
+interface Suite {
+  title: string
+  example: string
+  libraries: Setups
+  /** The function being memoized. */
+  fn: AnyFunction
+  /** Makes the `i`-th call. */
+  call: (memoized: AnyFunction, i: number) => number
+  misses?: boolean
 }
 
 let zeroCalls = 0
-function zeroWorkload() {
-  return ++zeroCalls
-}
 
-// Warms up, then times `HIT_ROUNDS` passes over `count` calls.
-function timeHits(count: number, call: (i: number) => number) {
-  for (let r = 0; r < WARMUP_ROUNDS; r++)
-    blackhole(call(r % count))
-
-  let operations = 0
-  const start = performance.now()
-
-  for (let r = 0; r < HIT_ROUNDS; r++) {
-    for (let i = 0; i < count; i++) {
-      blackhole(call(i))
-      operations++
-    }
-  }
-
-  return { ms: performance.now() - start, operations }
-}
-
-// Times `count` calls that should all be cache misses.
-function timeMisses(count: number, call: (i: number) => number) {
-  const start = performance.now()
-  for (let i = 0; i < count; i++)
-    blackhole(call(i))
-
-  return { ms: performance.now() - start, operations: count }
-}
-
-const argsJson = (...args: unknown[]) => JSON.stringify(args)
-
-const SUITES: Record<string, Suite> = {
-  'unary-hit': {
-    title: 'Unary string argument — hot cache hits',
-    note: 'All libraries use their natural unary-string path here.',
-    trials: HIT_TRIALS,
-    competitors: {
-      'memoza': { label: 'memoza', packageName: 'memoza', create: fn => memoza(fn) },
-      'memoize': { label: 'memoize', packageName: 'memoize', create: fn => memoizePkg(fn) },
-      'lodash': { label: 'lodash.memoize', packageName: 'lodash.memoize', create: fn => lodashMemoize(fn) },
-      'memoizee': { label: 'memoizee', packageName: 'memoizee', create: fn => memoizee(fn) },
-      'emotion': { label: '@emotion/memoize', packageName: '@emotion/memoize', create: fn => emotionMemoize(fn) },
-      'fast-memoize': { label: '@formatjs/fast-memoize', packageName: '@formatjs/fast-memoize', create: fn => fastMemoize(fn) },
+const GROUPS: Record<string, Record<string, Suite>> = {
+  'Cached calls with simple arguments': {
+    'string': {
+      title: 'String',
+      example: 'fn(\'a\')',
+      libraries: stringOnly,
+      fn: (s: string) => s.length,
+      call: (memoized, i) => memoized(strings[i]!),
     },
-    trial: (create) => {
-      const memoized = create(stringWorkload) as (input: string) => number
-
-      for (let r = 0; r < WARMUP_ROUNDS; r++)
-        blackhole(memoized(hitKeys[r % hitKeys.length]!))
-
-      let operations = 0
-      const start = performance.now()
-
-      for (let r = 0; r < HIT_ROUNDS; r++) {
-        for (let i = 0; i < hitKeys.length; i++) {
-          blackhole(memoized(hitKeys[i]!))
-          operations++
-        }
-      }
-
-      return { ms: performance.now() - start, operations }
+    'number': {
+      title: 'Number',
+      example: 'fn(1)',
+      libraries: asIs,
+      fn: (n: number) => n * 31,
+      call: (memoized, i) => memoized(i),
+    },
+    'no-args': {
+      title: 'No arguments',
+      example: 'fn()',
+      libraries: asIs,
+      fn: () => ++zeroCalls,
+      call: memoized => memoized(),
+    },
+    'two-args': {
+      title: 'Two numbers',
+      example: 'fn(1, 2)',
+      libraries: manyPrimitives,
+      fn: (a: number, b: number) => (a * 31) ^ (b * 17),
+      call: (memoized, i) => memoized(i % 97, (i * 7) % 101),
+    },
+    'three-args': {
+      title: 'Number, string, boolean',
+      example: 'fn(1, \'a\', true)',
+      libraries: manyPrimitives,
+      fn: (a: number, b: string, c: boolean) => a * 31 + b.length * 7 + (c ? 1 : 0),
+      call: (memoized, i) => memoized(i % 97, tags[i % 11]!, i % 2 === 0),
+    },
+    'instance': {
+      title: 'Same class instance',
+      example: 'fn(user)',
+      libraries: asIs,
+      fn: (user: User) => user.name.length,
+      call: (memoized, i) => memoized(users[i]!),
     },
   },
 
-  'unary-miss': {
-    title: 'Unary string argument — cold misses',
-    note: 'Each call uses a unique string key, so this mainly reflects cache insertion overhead.',
-    trials: MISS_TRIALS,
-    competitors: {
-      'memoza': { label: 'memoza', packageName: 'memoza', create: fn => memoza(fn) },
-      'memoize': { label: 'memoize', packageName: 'memoize', create: fn => memoizePkg(fn) },
-      'lodash': { label: 'lodash.memoize', packageName: 'lodash.memoize', create: fn => lodashMemoize(fn) },
-      'memoizee': { label: 'memoizee', packageName: 'memoizee', create: fn => memoizee(fn) },
-      'emotion': { label: '@emotion/memoize', packageName: '@emotion/memoize', create: fn => emotionMemoize(fn) },
-      'fast-memoize': { label: '@formatjs/fast-memoize', packageName: '@formatjs/fast-memoize', create: fn => fastMemoize(fn) },
+  'Cached calls with a new but equal object each time': {
+    'small-object': {
+      title: 'Small object',
+      example: 'fn({ id: 1, … })',
+      libraries: oneByValue,
+      fn: (value: ReturnType<typeof smallObject>) => value.id + value.nested.score,
+      call: (memoized, i) => memoized(smallObject(i)),
     },
-    trial: (create) => {
-      const memoized = create(stringWorkload) as (input: string) => number
-
-      let operations = 0
-      const start = performance.now()
-
-      for (let i = 0; i < missKeys.length; i++) {
-        blackhole(memoized(missKeys[i]!))
-        operations++
-      }
-
-      return { ms: performance.now() - start, operations }
+    'large-object': {
+      title: 'Large nested object',
+      example: 'fn({ filters: […], … })',
+      libraries: oneByValue,
+      fn: (value: ReturnType<typeof largeObject>) => value.page + value.filters.length,
+      call: (memoized, i) => memoized(largeObject(i)),
     },
-  },
-
-  'multi-hit': {
-    title: 'Two primitive arguments — hot cache hits',
-    note: 'Libraries that need custom keying are configured to cache both arguments by value.',
-    trials: HIT_TRIALS,
-    competitors: {
-      'memoza': { label: 'memoza', packageName: 'memoza', create: fn => memoza(fn) },
-      'memoize': { label: 'memoize (cacheKey: JSON.stringify)', packageName: 'memoize', create: fn => memoizePkg(fn, { cacheKey: jsonStringify }) },
-      'lodash': { label: 'lodash.memoize (resolver)', packageName: 'lodash.memoize', create: fn => lodashMemoize(fn, (...args: unknown[]) => JSON.stringify(args)) },
-      'memoizee': { label: 'memoizee', packageName: 'memoizee', create: fn => memoizee(fn) },
-      'fast-memoize': { label: '@formatjs/fast-memoize', packageName: '@formatjs/fast-memoize', create: fn => fastMemoize(fn) },
+    'mixed-args': {
+      title: 'Number and options object',
+      example: 'fn(1, { depth: 2 })',
+      libraries: manyByValue,
+      fn: (id: number, options: { verbose: boolean, depth: number }) => id * 31 + options.depth,
+      call: (memoized, i) => memoized(i % 79, { verbose: i % 2 === 0, depth: i % 5 }),
     },
-    trial: (create) => {
-      const memoized = create(tupleWorkload) as (a: number, b: number) => number
-
-      for (let r = 0; r < WARMUP_ROUNDS; r++) {
-        const pair = tupleKeys[r % tupleKeys.length]!
-        blackhole(memoized(pair[0], pair[1]))
-      }
-
-      let operations = 0
-      const start = performance.now()
-
-      for (let r = 0; r < HIT_ROUNDS; r++) {
-        for (let i = 0; i < tupleKeys.length; i++) {
-          const pair = tupleKeys[i]!
-          blackhole(memoized(pair[0], pair[1]))
-          operations++
-        }
-      }
-
-      return { ms: performance.now() - start, operations }
+    'array': {
+      title: 'Array of 20 numbers',
+      example: 'fn([1, 2, …])',
+      libraries: oneByValue,
+      fn: (values: number[]) => values.length + values[0]!,
+      call: (memoized, i) => memoized(range(20, j => i + j)),
+    },
+    'date': {
+      title: 'Date',
+      example: 'fn(new Date(0))',
+      libraries: oneByValue,
+      fn: (date: Date) => date.getTime() % 1000,
+      call: (memoized, i) => memoized(new Date(i * 86_400_001)),
+    },
+    'map': {
+      title: 'Map',
+      example: 'fn(new Map([[\'a\', 1]]))',
+      // A bare JSON.stringify turns every Map into `{}`.
+      libraries: keyedBy((map: Map<string, number>) => JSON.stringify([...map]), asIs.memoza!),
+      fn: (map: Map<string, number>) => map.get('a')! + map.size,
+      call: (memoized, i) => memoized(new Map([['a', i], ['b', i + 1], ['c', i + 2]])),
     },
   },
 
-  'object-hit': {
-    title: 'Single object argument by value — hot cache hits',
-    note: 'Every call allocates a fresh object; libraries are configured for by-value caching where needed.',
-    trials: HIT_TRIALS,
-    competitors: {
-      'memoza': { label: 'memoza', packageName: 'memoza', create: fn => memoza(fn) },
-      'memoize': { label: 'memoize (cacheKey: JSON.stringify)', packageName: 'memoize', create: fn => memoizePkg(fn, { cacheKey: jsonStringify }) },
-      'lodash': { label: 'lodash.memoize (resolver)', packageName: 'lodash.memoize', create: fn => lodashMemoize(fn, jsonStringify) },
-      'memoizee': { label: 'memoizee (normalizer: JSON.stringify)', packageName: 'memoizee', create: fn => memoizee(fn, { normalizer: jsonStringify }) },
-      'fast-memoize': { label: '@formatjs/fast-memoize', packageName: '@formatjs/fast-memoize', create: fn => fastMemoize(fn) },
+  'Cached calls with options': {
+    'max-age': {
+      title: 'String with `maxAge`',
+      example: '{ maxAge: 3_600_000 }',
+      libraries: {
+        memoza: { create: fn => memoza(fn, { maxAge: 3_600_000 }) },
+        memoize: { create: fn => memoizePkg(fn, { maxAge: 3_600_000 }) },
+        memoizee: { create: fn => memoizee(fn, { maxAge: 3_600_000 }) },
+      },
+      fn: (s: string) => s.length,
+      call: (memoized, i) => memoized(strings[i]!),
     },
-    trial: (create) => {
-      const memoized = create(objectWorkload) as (value: Obj) => number
-
-      for (let r = 0; r < WARMUP_ROUNDS; r++)
-        blackhole(memoized(makeObject(r % HIT_DATASET_SIZE)))
-
-      let operations = 0
-      const start = performance.now()
-
-      for (let r = 0; r < HIT_ROUNDS; r++) {
-        for (let i = 0; i < HIT_DATASET_SIZE; i++) {
-          blackhole(memoized(makeObject(i)))
-          operations++
-        }
-      }
-
-      return { ms: performance.now() - start, operations }
+    'custom-key': {
+      title: 'Custom key',
+      example: '{ cacheKey: user => user.id }',
+      libraries: keyedBy((user: User) => user.id, { custom: true, create: fn => memoza(fn, { cacheKey: user => user.id }) }),
+      fn: (user: User) => user.name.length,
+      call: (memoized, i) => memoized(users[i]!),
     },
   },
 
-  'zero-arg': {
-    title: 'No arguments — hot cache hits',
-    note: 'A lazily computed singleton, called over and over.',
-    trials: HIT_TRIALS,
-    competitors: {
-      'memoza': { label: 'memoza', packageName: 'memoza', create: fn => memoza(fn) },
-      'memoize': { label: 'memoize', packageName: 'memoize', create: fn => memoizePkg(fn) },
-      'lodash': { label: 'lodash.memoize', packageName: 'lodash.memoize', create: fn => lodashMemoize(fn) },
-      'memoizee': { label: 'memoizee', packageName: 'memoizee', create: fn => memoizee(fn) },
-      'fast-memoize': { label: '@formatjs/fast-memoize', packageName: '@formatjs/fast-memoize', create: fn => fastMemoize(fn) },
+  'First calls (nothing cached yet)': {
+    'string-miss': {
+      title: 'String',
+      example: 'fn(\'a\')',
+      libraries: stringOnly,
+      fn: (s: string) => s.length,
+      call: (memoized, i) => memoized(missStrings[i]!),
+      misses: true,
     },
-    trial: (create) => {
-      const memoized = create(zeroWorkload) as () => number
-      return timeHits(HIT_DATASET_SIZE, () => memoized())
+    'two-args-miss': {
+      title: 'Two numbers',
+      example: 'fn(1, 2)',
+      libraries: manyPrimitives,
+      fn: (a: number, b: number) => a ^ b,
+      call: (memoized, i) => memoized(i % 250, i),
+      misses: true,
     },
-  },
-
-  'three-args': {
-    title: 'Three primitive arguments — hot cache hits',
-    note: 'number, string and boolean. Libraries that need custom keying use JSON.stringify.',
-    trials: HIT_TRIALS,
-    competitors: {
-      'memoza': { label: 'memoza', packageName: 'memoza', create: fn => memoza(fn) },
-      'memoize': { label: 'memoize (cacheKey: JSON.stringify)', packageName: 'memoize', create: fn => memoizePkg(fn, { cacheKey: jsonStringify }) },
-      'lodash': { label: 'lodash.memoize (resolver)', packageName: 'lodash.memoize', create: fn => lodashMemoize(fn, argsJson) },
-      'memoizee': { label: 'memoizee', packageName: 'memoizee', create: fn => memoizee(fn) },
-      'fast-memoize': { label: '@formatjs/fast-memoize', packageName: '@formatjs/fast-memoize', create: fn => fastMemoize(fn) },
-    },
-    trial: (create) => {
-      const memoized = create(tripleWorkload) as typeof tripleWorkload
-      return timeHits(tripleKeys.length, (i) => {
-        const [a, b, c] = tripleKeys[i]!
-        return memoized(a, b, c)
-      })
-    },
-  },
-
-  'instance-hit': {
-    title: 'Class instance argument — hot cache hits',
-    note: 'Same instances every round, cached by reference. fast-memoize serialises them with JSON.stringify instead.',
-    trials: HIT_TRIALS,
-    competitors: {
-      'memoza': { label: 'memoza', packageName: 'memoza', create: fn => memoza(fn) },
-      'memoize': { label: 'memoize', packageName: 'memoize', create: fn => memoizePkg(fn) },
-      'lodash': { label: 'lodash.memoize', packageName: 'lodash.memoize', create: fn => lodashMemoize(fn) },
-      'memoizee': { label: 'memoizee', packageName: 'memoizee', create: fn => memoizee(fn) },
-      'fast-memoize': { label: '@formatjs/fast-memoize', packageName: '@formatjs/fast-memoize', create: fn => fastMemoize(fn) },
-    },
-    trial: (create) => {
-      const memoized = create(userWorkload) as typeof userWorkload
-      return timeHits(users.length, i => memoized(users[i]!))
-    },
-  },
-
-  'mixed-args': {
-    title: 'Primitive plus options object — hot cache hits',
-    note: 'Every call allocates a fresh options object; libraries are configured for by-value caching where needed.',
-    trials: HIT_TRIALS,
-    competitors: {
-      'memoza': { label: 'memoza', packageName: 'memoza', create: fn => memoza(fn) },
-      'memoize': { label: 'memoize (cacheKey: JSON.stringify)', packageName: 'memoize', create: fn => memoizePkg(fn, { cacheKey: jsonStringify }) },
-      'lodash': { label: 'lodash.memoize (resolver)', packageName: 'lodash.memoize', create: fn => lodashMemoize(fn, argsJson) },
-      'memoizee': { label: 'memoizee (normalizer: JSON.stringify)', packageName: 'memoizee', create: fn => memoizee(fn, { normalizer: jsonStringify }) },
-      'fast-memoize': { label: '@formatjs/fast-memoize', packageName: '@formatjs/fast-memoize', create: fn => fastMemoize(fn) },
-    },
-    trial: (create) => {
-      const memoized = create(mixedWorkload) as typeof mixedWorkload
-      return timeHits(HIT_DATASET_SIZE, i => memoized(i % 79, { verbose: i % 2 === 0, depth: i % 5 }))
-    },
-  },
-
-  'maxage-hit': {
-    title: 'Unary string argument with maxAge — hot cache hits',
-    note: 'Expiry enabled (1 hour), so every hit checks the entry age. Only libraries with maxAge support.',
-    trials: HIT_TRIALS,
-    competitors: {
-      memoza: { label: 'memoza', packageName: 'memoza', create: fn => memoza(fn, { maxAge: 3_600_000 }) },
-      memoize: { label: 'memoize', packageName: 'memoize', create: fn => memoizePkg(fn, { maxAge: 3_600_000 }) },
-      memoizee: { label: 'memoizee', packageName: 'memoizee', create: fn => memoizee(fn, { maxAge: 3_600_000 }) },
-    },
-    trial: (create) => {
-      const memoized = create(stringWorkload) as typeof stringWorkload
-      return timeHits(hitKeys.length, i => memoized(hitKeys[i]!))
-    },
-  },
-
-  'object-miss': {
-    title: 'Single object argument by value — cold misses',
-    note: 'Each call passes a new, unique object, so this reflects key derivation plus insertion.',
-    trials: MISS_TRIALS,
-    competitors: {
-      'memoza': { label: 'memoza', packageName: 'memoza', create: fn => memoza(fn) },
-      'memoize': { label: 'memoize (cacheKey: JSON.stringify)', packageName: 'memoize', create: fn => memoizePkg(fn, { cacheKey: jsonStringify }) },
-      'lodash': { label: 'lodash.memoize (resolver)', packageName: 'lodash.memoize', create: fn => lodashMemoize(fn, jsonStringify) },
-      'memoizee': { label: 'memoizee (normalizer: JSON.stringify)', packageName: 'memoizee', create: fn => memoizee(fn, { normalizer: jsonStringify }) },
-      'fast-memoize': { label: '@formatjs/fast-memoize', packageName: '@formatjs/fast-memoize', create: fn => fastMemoize(fn) },
-    },
-    trial: (create) => {
-      const memoized = create(objectWorkload) as typeof objectWorkload
-      return timeMisses(MISS_COUNT, i => memoized({ id: i, tag: objectTags[i % 11]!, nested: { even: i % 2 === 0, score: i % 17 } }))
+    'object-miss': {
+      title: 'Small object',
+      example: 'fn({ id: 1, … })',
+      libraries: oneByValue,
+      fn: (value: ReturnType<typeof smallObject>) => value.id + value.nested.score,
+      call: (memoized, i) => memoized(smallObject(i)),
+      misses: true,
     },
   },
 }
 
 function median(values: number[]) {
-  const sorted = [...values].sort((a, b) => a - b)
-  const mid = Math.floor(sorted.length / 2)
-  return sorted.length % 2 === 0
-    ? (sorted[mid - 1]! + sorted[mid]!) / 2
-    : sorted[mid]!
+  return [...values].sort((a, b) => a - b)[Math.floor(values.length / 2)]!
 }
 
 // --- child: one library, one suite, one process ----------------------------
 
-const [suiteId, competitorId] = process.argv.slice(2)
+let sink = 0
 
-if (suiteId !== undefined && competitorId !== undefined) {
-  const suite = SUITES[suiteId]
-  const competitor = suite?.competitors[competitorId]
+/** Nanoseconds per call. */
+function trial({ fn, call, misses }: Suite, create: Create): number {
+  const memoized = create(fn)
+  const count = misses ? MISS_COUNT : KEYS
+  const rounds = misses ? 1 : HIT_ROUNDS
 
-  if (!suite || !competitor) {
-    console.error(`unknown suite/competitor: ${suiteId} ${competitorId}`)
+  if (!misses) {
+    for (let i = 0; i < WARMUP_ROUNDS; i++)
+      sink ^= call(memoized, i % count)
+  }
+
+  const start = performance.now()
+  for (let round = 0; round < rounds; round++) {
+    for (let i = 0; i < count; i++)
+      sink ^= call(memoized, i)
+  }
+  return (performance.now() - start) * 1e6 / (rounds * count)
+}
+
+// A wrong key function is fast but useless, so check the answers first. Runs
+// in the parent: extra calls in the timed process would skew its JIT.
+function verify(suite: Suite, create: Create) {
+  const memoized = create(suite.fn)
+  if (suite.fn.length === 0)
+    return
+
+  for (let round = 0; round < 2; round++) {
+    for (let i = 0; i < KEYS; i++) {
+      if (suite.call(memoized, i) !== suite.call(suite.fn, i))
+        throw new Error(`wrong cached result for call ${i}`)
+    }
+  }
+}
+
+const suites = Object.assign({}, ...Object.values(GROUPS)) as Record<string, Suite>
+const [suiteId, library] = process.argv.slice(2)
+
+if (suiteId !== undefined && library !== undefined) {
+  const suite = suites[suiteId]
+  const setup = suite?.libraries[library as Library]
+  if (!suite || !setup) {
+    console.error(`unknown suite/library: ${suiteId} ${library}`)
     process.exit(1)
   }
 
-  const samples: number[] = []
-  let operations = 0
-
-  for (let trial = 0; trial < suite.trials; trial++) {
-    const result = suite.trial(competitor.create)
-    samples.push(result.ms)
-    operations = result.operations
-  }
-
-  const medianMs = median(samples)
-  console.log(JSON.stringify({
-    medianMs,
-    minMs: Math.min(...samples),
-    opsPerSecond: operations / (medianMs / 1000),
-    sink,
-  }))
+  // The best trial, since other programs can only ever slow one down.
+  console.log(JSON.stringify({ ns: Math.min(...range(TRIALS, () => trial(suite, setup.create))), sink }))
   process.exit(0)
 }
 
 // --- parent: spawn one process per library ---------------------------------
 
-interface Result {
-  label: string
-  medianMs: number
-  minMs: number
-  opsPerSecond: number
-}
-
-const nf = new Intl.NumberFormat('en-US', { maximumFractionDigits: 2 })
-const fmt = (n: number) => nf.format(n)
-
-function runChild(suite: string, competitor: string): Result {
-  const { label } = SUITES[suite]!.competitors[competitor]!
-  const child = Bun.spawnSync([process.execPath, import.meta.path, suite, competitor], {
-    stdout: 'pipe',
-    stderr: 'pipe',
-  })
-
+function runChild(suite: string, lib: string): number {
+  const child = Bun.spawnSync([process.execPath, import.meta.path, suite, lib], { stdout: 'pipe', stderr: 'pipe' })
   if (child.exitCode !== 0)
-    throw new Error(`${suite}/${competitor} failed:\n${child.stderr.toString()}`)
-
-  const payload = JSON.parse(child.stdout.toString().trim().split('\n').pop()!)
-  return { label, ...payload }
+    throw new Error(`${suite}/${lib} failed:\n${child.stderr.toString()}`)
+  return JSON.parse(child.stdout.toString()).ns
 }
 
-function printSuite(suite: Suite, rows: Result[], markdown: boolean) {
-  const sorted = [...rows].sort((a, b) => b.opsPerSecond - a.opsPerSecond)
-  const fastest = sorted[0]!.opsPerSecond
-  const cell = (r: Result) => [
-    r.label,
-    `${fmt(r.opsPerSecond)} ops/s`,
-    `${fmt(r.medianMs)} ms`,
-    `${(fastest / r.opsPerSecond).toFixed(2)}x`,
+const libraries = Object.keys(stringOnly) as Library[]
+const tables: string[] = []
+
+for (const [group, groupSuites] of Object.entries(GROUPS)) {
+  const columns = libraries.filter(lib => Object.values(groupSuites).some(suite => suite.libraries[lib]))
+  const rows = [
+    ['Arguments', 'Example', ...columns],
+    ['---', '---', ...columns.map(() => '--:')],
   ]
-  const header = ['Library', 'Median throughput', 'Median time', 'vs fastest']
 
-  if (markdown) {
-    console.log(`\n### ${suite.title}\n`)
-    if (suite.note)
-      console.log(`${suite.note}\n`)
-    console.log(`| ${header.join(' | ')} |`)
-    console.log(`|---|---|---|---|`)
-    for (const r of sorted)
-      console.log(`| ${cell(r).join(' | ')} |`)
-    return
+  for (const [id, suite] of Object.entries(groupSuites)) {
+    const used = columns.filter(lib => suite.libraries[lib])
+    for (const lib of used)
+      verify(suite, suite.libraries[lib]!.create)
+
+    // Libraries take turns, so a busy moment does not hit just one of them.
+    const runs = range(RUNS, () => used.map(lib => runChild(id, lib)))
+    const ns = new Map(used.map((lib, i) => [lib, median(runs.map(run => run[i]!))]))
+    const fastest = Math.min(...ns.values())
+
+    rows.push([suite.title, `\`${suite.example}\``, ...columns.map((lib) => {
+      const value = ns.get(lib)
+      if (value === undefined)
+        return '–'
+      const text = value < 10 ? value.toFixed(1) : Math.round(value).toLocaleString('en-US')
+      const cell = value <= fastest * 1.1 ? `**${text}**` : text
+      return suite.libraries[lib]!.custom ? `${cell} ¹` : cell
+    })])
   }
 
-  console.log(`\n# ${suite.title}`)
-  if (suite.note)
-    console.log(suite.note)
-
-  const widths = header.map((h, i) => Math.max(h.length, ...sorted.map(r => cell(r)[i]!.length)))
-  const line = (values: string[]) => values
-    .map((v, i) => (i === 0 ? v.padEnd(widths[i]!) : v.padStart(widths[i]!)))
-    .join(' | ')
-
-  console.log(line(header))
-  console.log(widths.map(w => '-'.repeat(w)).join('-|-'))
-  for (const r of sorted)
-    console.log(line(cell(r)))
+  const widths = rows[0]!.map((_, column) => Math.max(...rows.map(row => row[column]!.length)))
+  const lines = rows.map(row => `| ${row.map((cell, column) => cell.padEnd(widths[column]!)).join(' | ')} |`)
+  tables.push(`### ${group}\n\n${lines.join('\n')}`)
+  console.log(`\n${tables.at(-1)}`)
 }
 
-const markdown = process.env.BENCH_MARKDOWN === '1'
-const versions = new Map<string, string>()
+const versions = libraries.map((lib) => {
+  const path = lib === 'memoza' ? 'package.json' : `node_modules/${lib}/package.json`
+  return `${lib} ${JSON.parse(readFileSync(path, 'utf8')).version}`
+})
+const environment = `Bun ${Bun.version}, ${cpus()[0]!.model}. ${versions.join(', ')}.`
+console.log(`\n${environment}`)
 
-for (const suite of Object.values(SUITES)) {
-  for (const { packageName } of Object.values(suite.competitors)) {
-    if (!versions.has(packageName)) {
-      const path = packageName === 'memoza' ? 'package.json' : `node_modules/${packageName}/package.json`
-      versions.set(packageName, JSON.parse(readFileSync(path, 'utf8')).version)
-    }
-  }
-}
-
-const environment = [
-  `Runtime: Bun ${Bun.version}`,
-  `CPU: ${cpus()[0]!.model}`,
-  `Trials: ${HIT_TRIALS} per library (${MISS_TRIALS} for cold misses), median reported`,
-  `Hot-cache workload: ${HIT_DATASET_SIZE} keys x ${HIT_ROUNDS} rounds`,
-  `Cold-miss workload: ${MISS_COUNT} unique calls`,
-  `Versions: ${[...versions].map(([name, version]) => `${name}@${version}`).join(', ')}`,
-]
-
-if (markdown) {
-  console.log('<!-- generated by `bun bench/index.ts`, BENCH_MARKDOWN=1 -->')
-  console.log(environment.map(l => `- ${l}`).join('\n'))
-}
-else {
-  console.log('Memoization benchmark comparison')
-  console.log(environment.join('\n'))
-  console.log('')
-  console.log('Each library runs in its own process, so JIT state and call-site')
-  console.log('polymorphism from one library cannot skew the next.')
-  console.log('@emotion/memoize only supports a single string argument, so it only')
-  console.log('appears in the unary string suites.')
-}
-
-for (const [id, suite] of Object.entries(SUITES)) {
-  const results = Object.keys(suite.competitors).map(competitor => runChild(id, competitor))
-  printSuite(suite, results, markdown)
+if (process.argv.includes('--write')) {
+  const readme = readFileSync('README.md', 'utf8')
+  const [start, end] = ['<!-- bench:start -->', '<!-- bench:end -->']
+  const from = readme.indexOf(start)
+  const to = readme.indexOf(end)
+  if (from === -1 || to === -1)
+    throw new Error('README.md has no bench markers')
+  writeFileSync('README.md', `${readme.slice(0, from + start.length)}\n\n${tables.join('\n\n')}\n\n${environment}\n\n${readme.slice(to)}`)
 }

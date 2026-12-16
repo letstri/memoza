@@ -55,22 +55,58 @@ clearMemoizeCache(fn) // clears everything, including retained stale values
 
 ## Benchmark
 
-Bun 1.4.2, Apple M2 Pro, median of 7 trials. Each library runs in its own process. Run it yourself with `bun bench/index.ts`.
+Nanoseconds per call, **lower is better**. Bold marks the fastest library, along with any within 10% of it. Workloads a library does not support are marked –.
 
-| Workload | memoza | Best rival |
-|---|---|---|
-| Unary string, hot cache | **117,000,930 ops/s** | @emotion/memoize — tie |
-| Unary string, cold misses | **12,354,324 ops/s** | memoize — tie |
-| Two primitives, hot cache | **63,173,220 ops/s** | memoizee — 4.30x slower |
-| Three primitives, hot cache | **27,946,683 ops/s** | memoize — 2.55x slower |
-| No arguments, hot cache | 55,573,443 ops/s | memoizee — 1.81x faster |
-| Class instance, hot cache | 47,251,798 ops/s | lodash.memoize — 1.78x faster |
-| Unary string with `maxAge`, hot cache | 25,473,481 ops/s | memoize — 1.32x faster |
-| Object by value, hot cache | 5,022,045 ops/s | lodash.memoize — 1.43x faster |
-| Primitive + options object, hot cache | 6,642,768 ops/s | memoize — 1.48x faster |
-| Object by value, cold misses | 3,673,544 ops/s | memoize — 1.53x faster |
+¹ The library needs a hand-written key function for this workload. Without ¹, it works as is.
 
-Rivals need `JSON.stringify` resolvers for multi-argument and by-value workloads; memoza needs no configuration. It trails on the by-value rows on purpose: a bare `JSON.stringify` drops `undefined`, conflates `NaN`/`Infinity`/`null` and `-0`/`0`, and ignores `Map`/`Set` contents. memoza uses `JSON.stringify` only when the value has none of those, and keys the rest correctly, along with `Date`, `RegExp`, `BigInt`, cyclic objects, and class instances.
+<!-- bench:start -->
+
+### Cached calls with simple arguments
+
+| Arguments               | Example            | memoza  | memoize | memoizee | lodash.memoize | @formatjs/fast-memoize | @emotion/memoize |
+| ---                     | ---                | --:     | --:     | --:      | --:            | --:                    | --:              |
+| String                  | `fn('a')`          | 7.8     | 29      | 579      | 12             | 225                    | **5.8**          |
+| Number                  | `fn(1)`            | **5.2** | 28      | 61       | 6.7            | 6.1                    | –                |
+| No arguments            | `fn()`             | **7.1** | 28      | 9.2      | 9.7            | 219                    | –                |
+| Two numbers             | `fn(1, 2)`         | **16**  | 80 ¹    | 73       | 100 ¹          | 286                    | –                |
+| Number, string, boolean | `fn(1, 'a', true)` | **29**  | 99 ¹    | 113      | 134 ¹          | 364                    | –                |
+| Same class instance     | `fn(user)`         | **8.6** | 29      | 56       | 10             | 340                    | –                |
+
+### Cached calls with a new but equal object each time
+
+| Arguments                 | Example                   | memoza  | memoize   | memoizee  | lodash.memoize | @formatjs/fast-memoize |
+| ---                       | ---                       | --:     | --:       | --:       | --:            | --:                    |
+| Small object              | `fn({ id: 1, … })`        | 170     | **152** ¹ | 467 ¹     | **158** ¹      | 470                    |
+| Large nested object       | `fn({ filters: […], … })` | 1,030   | **676** ¹ | 2,208 ¹   | **703** ¹      | 2,185                  |
+| Number and options object | `fn(1, { depth: 2 })`     | 136     | **109** ¹ | 373 ¹     | 126 ¹          | 412                    |
+| Array of 20 numbers       | `fn([1, 2, …])`           | 324     | **282** ¹ | 729 ¹     | 316 ¹          | 729                    |
+| Date                      | `fn(new Date(0))`         | **102** | 428 ¹     | 475 ¹     | 407 ¹          | 476                    |
+| Map                       | `fn(new Map([['a', 1]]))` | 329     | **252** ¹ | **274** ¹ | 287 ¹          | **276** ¹              |
+
+### Cached calls with options
+
+| Arguments            | Example                         | memoza | memoize | memoizee | lodash.memoize | @formatjs/fast-memoize |
+| ---                  | ---                             | --:    | --:     | --:      | --:            | --:                    |
+| String with `maxAge` | `{ maxAge: 3_600_000 }`         | 34     | **30**  | 577      | –              | –                      |
+| Custom key           | `{ cacheKey: user => user.id }` | 19 ¹   | 30 ¹    | 21 ¹     | 14 ¹           | **8.9** ¹              |
+
+### First calls (nothing cached yet)
+
+| Arguments    | Example            | memoza  | memoize   | memoizee | lodash.memoize | @formatjs/fast-memoize | @emotion/memoize |
+| ---          | ---                | --:     | --:       | --:      | --:            | --:                    | --:              |
+| String       | `fn('a')`          | **31**  | **34**    | 78,836   | 63             | 264                    | 75               |
+| Two numbers  | `fn(1, 2)`         | **103** | **110** ¹ | 239      | 156 ¹          | 364                    | –                |
+| Small object | `fn({ id: 1, … })` | 259     | 269 ¹     | 649 ¹    | **203** ¹      | 619                    | –                |
+
+Bun 1.4.5, Apple M2 Pro. memoza 1.5.0, memoize 11.0.0, memoizee 0.4.17, lodash.memoize 4.1.2, @formatjs/fast-memoize 3.1.5, @emotion/memoize 0.9.0.
+
+<!-- bench:end -->
+
+Each number includes making the argument, so building a large object counts for every library alike. Every library runs in 5 separate processes; the table shows the median of their best trials. Differences of a few nanoseconds vary from run to run. Run it yourself with `bun bench/index.ts`.
+
+### Why by-value keys cost more
+
+memoza can trail a bare `JSON.stringify`, mostly on larger objects, and that is on purpose: `JSON.stringify` drops `undefined`, conflates `NaN`, `Infinity` and `null`, `-0` and `0`, and turns every `Map` and `Set` into `{}`, so different arguments can return each other's results. memoza checks for those first, uses `JSON.stringify` when it is safe, and keys the rest correctly, along with `Date`, `RegExp`, `BigInt`, cyclic objects and class instances.
 
 ## License
 
