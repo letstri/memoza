@@ -55,7 +55,69 @@ clearMemoizeCache(fn) // clears everything, including retained stale values
 
 ## Benchmark
 
-Nanoseconds per call, **lower is better**. Bold marks the fastest library, along with any within 10% of it. Workloads a library does not support are marked –.
+How long one call takes when its result is already cached. **A shorter bar is faster.** A bar ending in … is cut to fit.
+
+<!-- charts:start -->
+
+**String** `fn('a')`: memoza is 1.3x slower than the fastest
+
+```text
+@emotion/memoize        ████ 5.8 ns
+memoza                  █████ 7.8 ns
+lodash.memoize          ████████ 12 ns
+memoize                 ████████████████████ 29 ns
+@formatjs/fast-memoize  ████████████████████████████████… 225 ns
+memoizee                ████████████████████████████████… 579 ns
+```
+
+**Two numbers** `fn(1, 2)`: memoza is 4.6x faster than the next one
+
+```text
+memoza                  ████ 16 ns
+memoizee                ██████████████████ 73 ns
+memoize                 ████████████████████ 80 ns
+lodash.memoize          █████████████████████████ 100 ns
+@formatjs/fast-memoize  ████████████████████████████████… 286 ns
+```
+
+**Same class instance** `fn(user)`: memoza is 1.2x faster than the next one
+
+```text
+memoza                  ████ 8.6 ns
+lodash.memoize          █████ 10 ns
+memoize                 █████████████ 29 ns
+memoizee                ██████████████████████████ 56 ns
+@formatjs/fast-memoize  ████████████████████████████████… 340 ns
+```
+
+**Small object** `fn({ id: 1, … })`: memoza is 1.1x slower than the fastest
+
+```text
+memoize                 ██████████ 152 ns
+lodash.memoize          ███████████ 158 ns
+memoza                  ████████████ 170 ns
+memoizee                ████████████████████████████████ 467 ns
+@formatjs/fast-memoize  ████████████████████████████████ 470 ns
+```
+
+**Large nested object** `fn({ filters: […], … })`: memoza is 1.5x slower than the fastest
+
+```text
+memoize                 ██████████ 676 ns
+lodash.memoize          ██████████ 703 ns
+memoza                  ███████████████ 1,030 ns
+@formatjs/fast-memoize  ████████████████████████████████ 2,185 ns
+memoizee                ████████████████████████████████ 2,208 ns
+```
+
+<!-- charts:end -->
+
+In short: memoza is at or near the top for plain arguments and needs no setup. For large objects passed by value, a bare `JSON.stringify` key is faster but [less safe](#why-by-value-keys-cost-more).
+
+<details>
+<summary>All results and how they were measured</summary>
+
+Nanoseconds per call, lower is better. Bold marks the fastest library, along with any within 10% of it. Workloads a library does not support are marked –.
 
 ¹ The library needs a hand-written key function for this workload. Without ¹, it works as is.
 
@@ -103,6 +165,8 @@ Bun 1.4.5, Apple M2 Pro. memoza 1.5.0, memoize 11.0.0, memoizee 0.4.17, lodash.m
 <!-- bench:end -->
 
 Each number includes making the argument, so building a large object counts for every library alike. Every library runs in 5 separate processes; the table shows the median of their best trials. Differences of a few nanoseconds vary from run to run. Run it yourself with `bun bench/index.ts`.
+
+</details>
 
 ### Why by-value keys cost more
 

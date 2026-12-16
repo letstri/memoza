@@ -9,6 +9,7 @@ import lodashMemoize from 'lodash.memoize'
 import memoizePkg from 'memoize'
 import memoizee from 'memoizee'
 import { memoize as memoza } from '../src/memoize'
+import { chart } from './chart'
 
 // Usage:
 //   bun bench/index.ts            print the tables
@@ -257,6 +258,9 @@ const GROUPS: Record<string, Record<string, Suite>> = {
   },
 }
 
+// The suites drawn as charts; the rest only appear in the full tables.
+const CHARTS = ['string', 'two-args', 'instance', 'small-object', 'large-object']
+
 function median(values: number[]) {
   return [...values].sort((a, b) => a - b)[Math.floor(values.length / 2)]!
 }
@@ -326,6 +330,7 @@ function runChild(suite: string, lib: string): number {
 
 const libraries = Object.keys(stringOnly) as Library[]
 const tables: string[] = []
+const charts: string[] = []
 
 for (const [group, groupSuites] of Object.entries(GROUPS)) {
   const columns = libraries.filter(lib => Object.values(groupSuites).some(suite => suite.libraries[lib]))
@@ -343,6 +348,8 @@ for (const [group, groupSuites] of Object.entries(GROUPS)) {
     const runs = range(RUNS, () => used.map(lib => runChild(id, lib)))
     const ns = new Map(used.map((lib, i) => [lib, median(runs.map(run => run[i]!))]))
     const fastest = Math.min(...ns.values())
+    if (CHARTS.includes(id))
+      charts.push(chart({ title: suite.title, example: suite.example, ns: Object.fromEntries(ns) }))
 
     rows.push([suite.title, `\`${suite.example}\``, ...columns.map((lib) => {
       const value = ns.get(lib)
@@ -367,12 +374,19 @@ const versions = libraries.map((lib) => {
 const environment = `Bun ${Bun.version}, ${cpus()[0]!.model}. ${versions.join(', ')}.`
 console.log(`\n${environment}`)
 
+console.log(`\n${charts.join('\n\n')}`)
+
 if (process.argv.includes('--write')) {
   const readme = readFileSync('README.md', 'utf8')
-  const [start, end] = ['<!-- bench:start -->', '<!-- bench:end -->']
-  const from = readme.indexOf(start)
-  const to = readme.indexOf(end)
-  if (from === -1 || to === -1)
-    throw new Error('README.md has no bench markers')
-  writeFileSync('README.md', `${readme.slice(0, from + start.length)}\n\n${tables.join('\n\n')}\n\n${environment}\n\n${readme.slice(to)}`)
+  const replaceBlock = (text: string, name: string, content: string) => {
+    const start = `<!-- ${name}:start -->`
+    const from = text.indexOf(start)
+    const to = text.indexOf(`<!-- ${name}:end -->`)
+    if (from === -1 || to === -1)
+      throw new Error(`README.md has no ${name} markers`)
+    return `${text.slice(0, from + start.length)}\n\n${content}\n\n${text.slice(to)}`
+  }
+
+  const withCharts = replaceBlock(readme, 'charts', charts.join('\n\n'))
+  writeFileSync('README.md', replaceBlock(withCharts, 'bench', `${tables.join('\n\n')}\n\n${environment}`))
 }
